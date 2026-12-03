@@ -35,7 +35,9 @@ DEFAULT_MAX_FRAMES_CUT: int = 20
 cut from the end of the frame times exceeds this. A surplus means frames were lost without
 MVR reporting them (frame-ID barcodes agree with `LostFrames`, so they're missing from both),
 and it isn't known where: frame times after them are early, by up to the surplus (see
-https://github.com/AllenInstitute/npc_mvr/issues/2).
+https://github.com/AllenInstitute/npc_mvr/issues/2). For the behavior camera, unreported lost
+frames at reported lost-frame events are located with `CameraInput` and removed (see
+`get_unreported_lost_frames`); this count can't see them if sync stopped before MVR.
 
 From a scan of 372 sessions (1,169 cameras, 2022-2026): most cameras need 0-36 frames
 padded or cut 0-1; with < 0.1% lost frames the surplus was at most 9 frames in 2022-2024,
@@ -654,6 +656,19 @@ class CameraFrameTimes:
     ambiguous_intervals: tuple[tuple[float, float], ...] = ()
     """Unknown intervals inside the recording where the number of exposures is ambiguous,
     so frames after them can't be matched to exposures."""
+    unreported_lost_frames: tuple[tuple[int, int], ...] = ()
+    """(frame ID, count): exposures on sync lost without MVR reporting them, placed after
+    the frame ID (the last reported lost frame of a lost-frame event). Found from the lick
+    sensor latched in `CameraInput` vs. the lick sensor on sync (see
+    `get_unreported_lost_frames`); their exposures are removed from `frame_times`."""
+    unreported_lost_frames_reason: str | None = None
+    """Why frame times can't be trusted after lost-frame events: unreported lost frames
+    couldn't be resolved (behavior camera), or this camera lost frames at the same time as
+    a camera with unreported lost frames (other cameras)."""
+
+    @property
+    def num_unreported_lost_frames(self) -> int:
+        return sum(n for _, n in self.unreported_lost_frames)
 
     @property
     def num_frames_cut(self) -> int:
@@ -664,11 +679,17 @@ class CameraFrameTimes:
     @property
     def num_unaccounted_frames(self) -> int:
         """Exposures on sync that are neither in the video nor listed as lost by MVR."""
-        return self.num_exposures - (self.num_frames_recorded + self.num_lost_frames)
+        return self.num_exposures - (
+            self.num_frames_recorded + self.num_lost_frames + self.num_unreported_lost_frames
+        )
 
     @property
     def lost_frame_percentage(self) -> float:
-        return 100 * self.num_lost_frames / max(self.num_frames_recorded, 1)
+        return (
+            100
+            * (self.num_lost_frames + self.num_unreported_lost_frames)
+            / max(self.num_frames_recorded, 1)
+        )
 
     def corrected_frame_times(self) -> npt.NDArray[np.float64]:
         """Frame times matched to the video's frame count: nans appended for frames that
@@ -699,6 +720,8 @@ class CameraFrameTimes:
                 "number of exposures is ambiguous in intervals where sync events are "
                 f"unknown {self.ambiguous_intervals}"
             )
+        if self.unreported_lost_frames_reason:
+            return self.unreported_lost_frames_reason
         if max_frames_cut is not None and self.num_frames_cut > max_frames_cut:
             return (
                 f"{self.num_frames_cut} frame times would be cut from the end (limit "
@@ -728,6 +751,8 @@ class CameraFrameTimes:
             "unknown_intervals": self.unknown_intervals,
             "is_start_unknown": self.is_start_unknown,
             "ambiguous_intervals": self.ambiguous_intervals,
+            "unreported_lost_frames": self.unreported_lost_frames,
+            "unreported_lost_frames_reason": self.unreported_lost_frames_reason,
         }
 
 
@@ -798,6 +823,165 @@ def fill_unknown_intervals(
     return edges, inserted, tuple(sorted(ambiguous))
 
 
+LOST_FRAME_EVENT_MAX_GAP: int = 60
+"""Lost frame IDs within this many IDs of each other are one lost-frame event (MVR loses
+frames from all cameras together, in bursts)."""
+
+LICK_SENSOR_CAMERA_INPUT_LATENCY: float = -0.0055
+"""Median of (lick sensor rising edge on sync - exposure time of the frame where MVR's
+`CameraInput` goes high), from 285 sessions (2022-2026): -5.3 ms, all within
+[-13.7, +3.0] ms, i.e. one frame period."""
+
+
+def get_lost_frame_events(
+    lost_frame_ids: npt.ArrayLike, max_gap: int = LOST_FRAME_EVENT_MAX_GAP
+) -> tuple[tuple[int, int], ...]:
+    """(first, last) frame ID of each burst of lost frames.
+
+    >>> get_lost_frame_events([300265, 300266, 300269, 400000])
+    ((300265, 300269), (400000, 400000))
+    >>> get_lost_frame_events([])
+    ()
+    """
+    ids = np.sort(np.asarray(lost_frame_ids, dtype=np.int64))
+    if not ids.size:
+        return ()
+    splits = np.where(np.diff(ids) > max_gap)[0] + 1
+    return tuple((int(g[0]), int(g[-1])) for g in np.split(ids, splits))
+
+
+def get_camera_input_rising_frame_ids(
+    info_path_or_data: MVRInfoData | npc_io.PathLike,
+) -> npt.NDArray[np.int64]:
+    """Frame IDs where MVR's `CameraInput` (input line latched per frame, e.g. the lick
+    sensor on the behavior camera) goes high. Frame IDs count lost frames: they're the IDs in
+    the frame barcodes and `LostFrames`.
+
+    `CameraInput` is `"<input>,<initial state>,<frame ID>,<state>,..."`.
+
+    >>> get_camera_input_rising_frame_ids({'CameraInput': ['1,0,10,1,12,0,20,1,25,0,30,1']})
+    array([10, 20, 30])
+    >>> get_camera_input_rising_frame_ids({'CameraInput': ['1,0']}).size
+    0
+    """
+    info = get_video_info_data(info_path_or_data)
+    camera_input = (info.get("CameraInput") or [""])[0]
+    values = np.array([int(v) for v in camera_input.split(",") if v.strip()], dtype=np.int64)
+    if values.size < 4:
+        return np.array([], dtype=np.int64)
+    pairs = values[2 : 2 + 2 * ((values.size - 2) // 2)].reshape(-1, 2)
+    return pairs[pairs[:, 1] == 1, 0]
+
+
+def get_unreported_lost_frames(
+    exposing_times: npt.ArrayLike,
+    lost_frame_ids: npt.ArrayLike,
+    camera_input_frame_ids: npt.ArrayLike,
+    lick_times: npt.ArrayLike,
+    latency: float = LICK_SENSOR_CAMERA_INPUT_LATENCY,
+    min_rises: int = 5,
+    min_fraction: float = 0.8,
+    max_unreported: int = 15,
+) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...], str | None]:
+    """Find exposures lost without MVR reporting them, using the lick sensor latched per frame
+    by MVR (`CameraInput`, behavior camera) as ground truth for which exposure each frame ID
+    belongs to.
+
+    MVR sometimes loses more frames than it reports in `LostFrames`: the exposures are on sync,
+    but the frames got no frame ID (the IDs in the frame barcodes agree with `LostFrames`).
+    This happens at reported lost-frame events, and all cameras can be affected. Every frame
+    after one is matched to an exposure that's too early, by the number of unreported frames
+    (e.g. 706401_2024-04-22: 2 frames from 2630 s, 5 from ~3000 s).
+
+    - frame ID n (1-based; 0 is the metadata frame) is exposure n - 1 + (unreported lost
+      frames before n)
+    - the frame IDs between lost-frame events are a segment; in each segment with at least
+      `min_rises` `CameraInput` rising edges, find the offset K that puts the sync lick onset
+      within half a frame period of `exposure[n - 1 + K] + latency` for the most rising edges
+      (at least `min_fraction`). Segments that don't qualify are skipped.
+    - K is 0 at the start of the recording and can only grow: an increase is assigned to the
+      lost-frame event(s) since the last segment where K was found. If there's more than one,
+      it's put after the last and the IDs from the first to the last are returned as ambiguous
+      (their exposures aren't known).
+
+    Returns ((frame ID after which exposures were lost, count), ...), ((first, last) ambiguous
+    frame ID, ...), reason why the frame times can't be corrected (or None).
+
+    >>> period = 1 / 60
+    >>> exposures = np.arange(1000) * period
+    >>> lost = [300]  # reported; IDs 1-1000 -> exposures 0-999
+    >>> ids = np.array([50, 120, 180, 250, 290, 350, 420, 500, 600, 700, 800, 900])
+    >>> unreported = 2
+    >>> licks = exposures[np.where(ids > 300, ids - 1 + unreported, ids - 1)] - 0.005
+    >>> get_unreported_lost_frames(exposures, lost, ids, licks)
+    (((300, 2),), (), None)
+    >>> get_unreported_lost_frames(exposures, lost, ids, exposures[ids - 1] - 0.005)
+    ((), (), None)
+    >>> get_unreported_lost_frames(exposures, [300, 400], ids, licks)  # which event? ambiguous
+    (((400, 2),), ((300, 400),), None)
+    """
+    exposures = np.asarray(exposing_times, dtype=np.float64)
+    lost = np.asarray(lost_frame_ids, dtype=np.int64)
+    rises = np.asarray(camera_input_frame_ids, dtype=np.int64)
+    rises = rises[(rises > 0) & ~np.isin(rises, lost)]
+    licks = np.sort(np.asarray(lick_times, dtype=np.float64))
+    events = get_lost_frame_events(lost)
+    if not events or rises.size < min_rises or licks.size < 2 or exposures.size < 2:
+        return (), (), None
+    period = float(np.nanmedian(np.diff(exposures)))
+
+    def hits(ids: npt.NDArray[np.int64], k: int) -> tuple[int, int]:
+        idx = ids - 1 + k
+        idx = idx[(idx >= 0) & (idx < exposures.size)]
+        t = exposures[idx] + latency
+        t = t[np.isfinite(t) & (t > licks[0] - 1) & (t < licks[-1] + 1)]
+        if not t.size:
+            return 0, 0
+        j = np.clip(np.searchsorted(licks, t), 1, licks.size - 1)
+        d = np.minimum(np.abs(licks[j] - t), np.abs(licks[j - 1] - t))
+        return int((d < period / 2).sum()), int(t.size)
+
+    unreported: list[tuple[int, int]] = []
+    ambiguous: list[tuple[int, int]] = []
+    k_prev = 0
+    pending: list[tuple[int, int]] = []  # events since K was last found
+    bounds = [(0, events[0][0])] + [
+        (events[i][1], events[i + 1][0]) for i in range(len(events) - 1)
+    ] + [(events[-1][1], np.iinfo(np.int64).max)]
+    for i, (start, stop) in enumerate(bounds):
+        if i > 0:
+            pending.append(events[i - 1])
+        ids = rises[(rises > start) & (rises < stop)]
+        scores = {k: hits(ids, k) for k in range(k_prev - 2, k_prev + max_unreported + 1)}
+        best = max(scores, key=lambda k: scores[k][0])
+        n_hits, n = scores[best]
+        if n < min_rises or n_hits < min_fraction * n:
+            continue
+        if sum(s[0] == n_hits for s in scores.values()) > 1:
+            continue  # tie: can't tell
+        if best < k_prev:
+            return (
+                tuple(unreported),
+                tuple(ambiguous),
+                f"frame IDs {start}-{stop} are {k_prev - best} frame(s) behind the previous "
+                "segment according to `CameraInput` vs. lick sensor on sync: can't correct",
+            )
+        if best > k_prev:
+            if not pending:
+                return (
+                    tuple(unreported),
+                    tuple(ambiguous),
+                    f"frame IDs before {stop} are offset by {best} exposure(s) from the start "
+                    "of the recording according to `CameraInput` vs. lick sensor on sync",
+                )
+            unreported.append((pending[-1][1], best - k_prev))
+            if len(pending) > 1:
+                ambiguous.append((pending[0][0], pending[-1][1]))
+            k_prev = best
+        pending = []
+    return tuple(unreported), tuple(ambiguous), None
+
+
 def get_camera_frame_times(
     sync_path_or_dataset: npc_io.PathLike | npc_sync.SyncDataset,
     *video_paths: npc_io.PathLike,
@@ -830,6 +1014,7 @@ def get_camera_frame_times(
             f"Camera lines are plugged into sync incorrectly - we'll accommodate for this, but if this is a recent session check the rig: {correct_sync_line_name_mapping}"
         )
     results: dict[CameraName, CameraFrameTimes] = {}
+    lost_event_times: dict[CameraName, dict[int, float]] = {}
     for camera, sync_camera in correct_sync_line_name_mapping.items():
         if camera not in camera_to_video_path:
             continue
@@ -911,12 +1096,38 @@ def get_camera_frame_times(
             for a, b in ambiguous_intervals
             if exposing_times[0] <= a and b <= exposing_times[-1]
         )
-        lost_frames = get_lost_frames_from_camera_info(info)
-        keep = np.ones(exposing_times.size, dtype=bool)
-        keep[lost_frames[lost_frames < exposing_times.size].astype(int)] = False
-        camera_frame_times = np.where(is_inserted, np.nan, exposing_times)[keep]
-        # Insert a nan frame time at the beginning to account for metadata frame
-        camera_frame_times = np.insert(camera_frame_times, 0, np.nan)
+        lost_frames = get_lost_frames_from_camera_info(info).astype(np.int64)
+        exposure_times = np.where(is_inserted, np.nan, exposing_times)
+        unreported: tuple[tuple[int, int], ...] = ()
+        ambiguous_ids: tuple[tuple[int, int], ...] = ()
+        unreported_reason = None
+        if (
+            camera == "behavior"
+            and lost_frames.size
+            and "lick_sensor" in sync_data.line_labels
+            and (rises := get_camera_input_rising_frame_ids(info)).size
+        ):
+            unreported, ambiguous_ids, unreported_reason = get_unreported_lost_frames(
+                exposure_times,
+                lost_frames,
+                rises,
+                sync_data.get_rising_edges("lick_sensor", units="seconds"),
+            )
+            if unreported:
+                logger.warning(
+                    f"{video_path.as_posix()}: MVR lost more frames than reported in "
+                    f"`LostFrames` (frame ID, unreported count): {unreported}, according to "
+                    "`CameraInput` vs. lick sensor on sync. Removed their exposures"
+                    + (f"; frame IDs {ambiguous_ids} have nan times" if ambiguous_ids else "")
+                )
+            if unreported_reason:
+                unreported_reason = f"unreported lost frames: {unreported_reason}"
+        camera_frame_times = match_frames_to_exposures(
+            exposure_times, lost_frames, unreported, ambiguous_ids
+        )
+        lost_event_times[camera] = get_lost_frame_event_times(
+            exposure_times, lost_frames, unreported
+        )
         results[camera] = CameraFrameTimes(
             camera_name=camera,
             video_path=video_path,
@@ -930,8 +1141,96 @@ def get_camera_frame_times(
             unknown_intervals=unknown_intervals,
             is_start_unknown=is_start_unknown,
             ambiguous_intervals=ambiguous_intervals,
+            unreported_lost_frames=unreported,
+            unreported_lost_frames_reason=unreported_reason,
         )
+    # MVR loses frames from all cameras at the same time: cameras without `CameraInput` that
+    # lost frames when the behavior camera had unreported lost frames probably did too, by an
+    # unknown amount
+    if (b := results.get("behavior")) is not None and b.unreported_lost_frames:
+        bad_times = [
+            lost_event_times["behavior"][frame_id]
+            for frame_id, _ in b.unreported_lost_frames
+        ]
+        for camera, c in results.items():
+            if camera == "behavior" or c.unreported_lost_frames_reason:
+                continue
+            overlap = sorted(
+                round(t, 1)
+                for t in lost_event_times[camera].values()
+                if any(abs(t - bt) < 1 for bt in bad_times)
+            )
+            if overlap:
+                results[camera] = dataclasses.replace(
+                    c,
+                    unreported_lost_frames_reason=(
+                        f"lost frames at {overlap} s, when the behavior camera lost more "
+                        "frames than MVR reported: this camera's frame times may be early "
+                        "after them"
+                    ),
+                )
     return results
+
+
+def match_frames_to_exposures(
+    exposure_times: npt.ArrayLike,
+    lost_frame_ids: npt.ArrayLike,
+    unreported_lost_frames: Iterable[tuple[int, int]] = (),
+    ambiguous_frame_ids: Iterable[tuple[int, int]] = (),
+) -> npt.NDArray[np.float64]:
+    """Frame times for the frames in the video (with a nan for the metadata frame at index
+    0), from the exposures in the recording on sync.
+
+    - frame ID n (1-based, as in the frame barcodes and `LostFrames`) is exposure n - 1, plus
+      the number of unreported lost frames before it
+    - exposures of lost frames are removed
+    - frames with IDs in `ambiguous_frame_ids` (inclusive ranges) get nan
+    - the result has one time per exposure that isn't lost (plus the metadata frame): it may
+      be longer or shorter than the video (see `CameraFrameTimes.corrected_frame_times`)
+
+    >>> match_frames_to_exposures([10., 11., 12., 13., 14., 15.], [3])  # frame ID 3 lost
+    array([nan, 10., 11., 13., 14., 15.])
+    >>> match_frames_to_exposures([10., 11., 12., 13., 14., 15.], [3], [(3, 1)])
+    array([nan, 10., 11., 14., 15.])
+    >>> match_frames_to_exposures([10., 11., 12., 13., 14., 15., 16.], [2, 4], [(4, 1)], [(2, 4)])
+    array([nan, 10., nan, 15., 16.])
+    """
+    times = np.array(exposure_times, dtype=np.float64)
+    lost = np.asarray(lost_frame_ids, dtype=np.int64)
+    unreported = sorted(unreported_lost_frames)
+
+    def exposure_index(frame_id: int | npt.NDArray[np.int64]) -> Any:
+        return frame_id - 1 + sum(
+            np.where(np.asarray(frame_id) > after, n, 0) for after, n in unreported
+        )
+
+    drop = list(np.atleast_1d(exposure_index(lost))) if lost.size else []
+    for after, n in unreported:
+        start = exposure_index(after) + 1
+        drop.extend(range(start, start + n))
+    for first, last in ambiguous_frame_ids:
+        times[max(exposure_index(first), 0) : exposure_index(last) + 1] = np.nan
+    keep = np.ones(times.size, dtype=bool)
+    drop_idx = np.asarray(drop, dtype=np.int64)
+    keep[drop_idx[(drop_idx >= 0) & (drop_idx < times.size)]] = False
+    return np.insert(times[keep], 0, np.nan)
+
+
+def get_lost_frame_event_times(
+    exposure_times: npt.ArrayLike,
+    lost_frame_ids: npt.ArrayLike,
+    unreported_lost_frames: Iterable[tuple[int, int]] = (),
+) -> dict[int, float]:
+    """Time of the first exposure of each lost-frame event, keyed by the event's first and
+    last frame ID."""
+    times = np.asarray(exposure_times, dtype=np.float64)
+    unreported = tuple(unreported_lost_frames)
+    out: dict[int, float] = {}
+    for first, last in get_lost_frame_events(lost_frame_ids):
+        idx = first - 1 + sum(n for after, n in unreported if first > after)
+        if 0 <= idx < times.size:
+            out[first] = out[last] = float(times[idx])
+    return out
 
 
 def get_video_frame_times(

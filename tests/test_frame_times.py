@@ -67,6 +67,64 @@ def test_ambiguous_count_excludes_camera() -> None:
     assert "ambiguous" in c.get_exclusion_reason()
 
 
+def test_lost_frame_id_is_exposure_id_minus_one() -> None:
+    # frame ID n (barcode, 1-based) <-> exposure n - 1: the frame after a lost frame keeps its
+    # own exposure (previously got the lost frame's)
+    exposures = np.arange(10, dtype=float)
+    t = npc_mvr.match_frames_to_exposures(exposures, [4, 5])
+    ids = [i for i in range(1, 11) if i not in (4, 5)]
+    np.testing.assert_array_equal(t[1:], np.array(ids) - 1.0)
+
+
+def _lick_bouts(rng: np.random.Generator, n_frames: int) -> np.ndarray:
+    """Frame IDs of lick-sensor rising edges: bouts of ~7-frame-interval licks."""
+    ids: list[int] = []
+    start = 200
+    while start < n_frames - 200:
+        n = rng.integers(3, 12)
+        ids.extend(start + np.cumsum(rng.integers(6, 9, n)))
+        start = ids[-1] + rng.integers(100, 600)
+    return np.array(ids)
+
+
+def test_unreported_lost_frames_found_and_removed() -> None:
+    rng = np.random.default_rng(0)
+    period = 1 / 60
+    n = 60_000
+    exposures = 10 + np.arange(n) * period
+    lost = np.array([10_000, 25_000, 25_001, 40_000, 40_500])
+    unreported = {25_001: 2, 40_500: 3}  # after these IDs
+    rises = _lick_bouts(rng, n - 10)
+    rises = rises[~np.isin(rises, lost)]
+    rises = rises[(rises < 40_000) | (rises > 40_500)]  # no licks between the last two events
+    extra = sum(
+        np.where(rises > after, k, 0) for after, k in unreported.items()
+    )
+    licks = exposures[rises - 1 + extra] - rng.uniform(0, 0.012, rises.size)
+    found, ambiguous, reason = npc_mvr.get_unreported_lost_frames(exposures, lost, rises, licks)
+    assert reason is None
+    assert found == ((25_001, 2), (40_500, 3))
+    assert ambiguous == ((40_000, 40_500),)
+    t = npc_mvr.match_frames_to_exposures(exposures, lost, found, ambiguous)
+    vi = rises - np.searchsorted(lost, rises)
+    d = licks - t[vi]
+    ok = np.isfinite(d)
+    assert ok.sum() == rises.size
+    assert ((d > -0.0135) & (d <= 0)).all()
+    assert len(t) == n - len(lost) - 5 + 1
+
+
+def test_unreported_lost_frames_decrease_is_reason() -> None:
+    period = 1 / 60
+    exposures = np.arange(5000) * period
+    rises = np.arange(100, 4900, 37)
+    lost = [2000]
+    shift = np.where(rises > 2000, -1, 0)  # frames *ahead* of exposures: not possible
+    licks = exposures[rises - 1 + shift] - 0.005
+    *_, reason = npc_mvr.get_unreported_lost_frames(exposures, lost, rises, licks)
+    assert reason is not None and "behind" in reason
+
+
 if __name__ == "__main__":
     import pytest
 

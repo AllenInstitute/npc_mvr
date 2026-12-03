@@ -129,3 +129,9 @@ if __name__ == "__main__":
     import pytest
 
     pytest.main(["-v", __file__])
+
+
+def test_small_surplus_is_tolerated() -> None:
+    # eye cameras typically have 1 extra exposure at the end; allow at most 1 more
+    assert _camera(num_exposures=100_002, num_frames_recorded=100_000, lost=0).get_exclusion_reason() is None
+    assert "cut" in _camera(num_exposures=100_003, num_frames_recorded=100_000, lost=0).get_exclusion_reason()

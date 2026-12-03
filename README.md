@@ -49,7 +49,7 @@ array([       nan,   14.08409,   14.10075, ..., 5084.4582 , 5084.47487, 5084.491
 `MVRDataset.video_paths` (and `frame_times`, `video_data` etc.) leaves out cameras whose
 frame times can't be trusted, with a warning. The reasons are in `d.excluded_cameras`, and
 all videos found are in `d.all_video_paths`:
-- more than `max_frames_cut` (default 20) surplus exposures on sync that MVR doesn't account
+- more than `max_frames_cut` (default 2) surplus exposures on sync that MVR doesn't account
   for (frames lost without being reported, so frame times drift)
 - more than `max_lost_frame_percentage` (default 0.1%) frames lost
 - the recording started inside an interval where sync events are unknown

@@ -29,7 +29,7 @@ recording."""
 CameraName: TypeAlias = Literal["eye", "face", "behavior", "head", "nose"]
 CameraNameOnSync: TypeAlias = Literal["eye", "face", "beh", "head", "nose"]
 
-DEFAULT_MAX_FRAMES_CUT: int = 20
+DEFAULT_MAX_FRAMES_CUT: int = 2
 """Cameras with more exposures on sync than MVR accounts for (`FramesRecorded` +
 `FramesLostCount`) are excluded by `MVRDataset` if the surplus timestamps that would be
 cut from the end of the frame times exceeds this. A surplus means frames were lost without
@@ -39,9 +39,13 @@ https://github.com/AllenInstitute/npc_mvr/issues/2). For the behavior camera, un
 frames at reported lost-frame events are located with `CameraInput` and removed (see
 `get_unreported_lost_frames`); this count can't see them if sync stopped before MVR.
 
-From a scan of 372 sessions (1,169 cameras, 2022-2026): most cameras need 0-36 frames
-padded or cut 0-1; with < 0.1% lost frames the surplus was at most 9 frames in 2022-2024,
-but eye cameras in 2025 reach 41 (with ~0.02% lost)."""
+From a scan of 310 ephys sessions (raw sync; 532 cameras where sync outlasted MVR,
+2022-2026): the surplus is 0 (behavior/face) or 1 (eye: an extra exposure at the end) in most
+cameras, 1 in 17 behavior/face and 2 in 5 eye cameras, then a gap: 3-9 in 3 behavior/face
+cameras (636766_2023-01-24, 644864_2023-02-02) and 7-41 in 18 eye cameras (2023, 2025).
+Surpluses past the gap are real drift: in 644864_2023-02-02 lick-triggered spout motion in the
+behavior and face videos moves 2 frames earlier after the lost-frame events at ~2100-2600 s
+(surplus 9 and 3). The limit of 2 keeps the end-of-recording exposure plus at most one frame of drift."""
 
 DEFAULT_MAX_LOST_FRAME_PERCENTAGE: float = 0.1
 """Cameras with more lost frames than this (% of `FramesRecorded`, from the info json)
